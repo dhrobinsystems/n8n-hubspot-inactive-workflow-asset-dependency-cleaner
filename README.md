@@ -72,6 +72,8 @@ Decommissioning stale HubSpot workflows by hand frequently breaks silent lead ca
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow
 
 ```text
