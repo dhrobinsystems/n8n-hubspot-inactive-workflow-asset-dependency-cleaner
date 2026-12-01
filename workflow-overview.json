@@ -1,0 +1,259 @@
+{
+  "name": "n8n-hubspot-inactive-workflow-asset-dependency-cleaner",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Weekly Audit Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-inactive-workflow-audit",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Manual Audit Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        460
+      ],
+      "webhookId": "hs-inactive-wf-audit-001"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const env = $env || {};\nconst firstItem = ($input.all()[0] && $input.all()[0].json) || {};\nconst rawBody = firstItem.body && typeof firstItem.body === 'object' ? firstItem.body : firstItem;\n\nconst parseBool = (val, fallback) => {\n  if (typeof val === 'boolean') return val;\n  if (typeof val === 'string') {\n    const v = val.trim().toLowerCase();\n    if (['true', '1', 'yes', 'y'].includes(v)) return true;\n    if (['false', '0', 'no', 'n'].includes(v)) return false;\n  }\n  return fallback;\n};\n\nconst parseIntSafe = (val, fallback, minVal, maxVal) => {\n  const n = Number.parseInt(String(val ?? ''), 10);\n  if (!Number.isFinite(n)) return fallback;\n  return Math.min(Math.max(n, minVal), maxVal);\n};\n\nconst dryRun = parseBool(rawBody.dryRun !== undefined ? rawBody.dryRun : env.DRY_RUN, true);\nconst sandboxMode = parseBool(rawBody.sandboxMode !== undefined ? rawBody.sandboxMode : env.SANDBOX_MODE, true);\nconst allowLiveArchive = parseBool(rawBody.allowLiveArchive !== undefined ? rawBody.allowLiveArchive : env.ALLOW_LIVE_ARCHIVE, false);\nconst inactiveDaysThreshold = parseIntSafe(\n  rawBody.inactiveDaysThreshold !== undefined ? rawBody.inactiveDaysThreshold : env.INACTIVE_DAYS_THRESHOLD,\n  90,\n  1,\n  3650\n);\nconst pageSize = parseIntSafe(env.HUBSPOT_PAGE_SIZE, 100, 1, 200);\nconst maxWorkflowsToScan = parseIntSafe(env.MAX_WORKFLOWS_TO_SCAN, 500, 1, 5000);\nconst requestTimeoutMs = parseIntSafe(env.REQUEST_TIMEOUT_MS, 15000, 1000, 120000);\nconst maxRetries = parseIntSafe(env.MAX_RETRIES, 4, 0, 10);\nconst retryBaseDelayMs = parseIntSafe(env.RETRY_BASE_DELAY_MS, 1000, 100, 30000);\nconst namePrefixFilter = String(rawBody.namePrefixFilter !== undefined ? rawBody.namePrefixFilter : (env.NAME_PREFIX_FILTER || '')).trim();\nconst excludeNameRegexRaw = String(rawBody.excludeNameRegex !== undefined ? rawBody.excludeNameRegex : (env.EXCLUDE_NAME_REGEX || '')).trim();\nconst reportWebhookUrl = String(rawBody.reportWebhookUrl !== undefined ? rawBody.reportWebhookUrl : (env.REPORT_WEBHOOK_URL || '')).trim();\nconst slackWebhookUrl = String(rawBody.slackWebhookUrl !== undefined ? rawBody.slackWebhookUrl : (env.SLACK_WEBHOOK_URL || '')).trim();\n\nif (excludeNameRegexRaw) {\n  try {\n    new RegExp(excludeNameRegexRaw, 'i');\n  } catch (err) {\n    throw new Error(`Invalid EXCLUDE_NAME_REGEX '${excludeNameRegexRaw}': ${err.message}`);\n  }\n}\n\nconst nowMs = Date.now();\nconst cutoffMs = nowMs - inactiveDaysThreshold * 86400000;\nconst runId = `audit-${new Date(nowMs).toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`;\n\nreturn [\n  {\n    json: {\n      runId,\n      triggeredAt: new Date(nowMs).toISOString(),\n      inactiveDaysThreshold,\n      cutoffIso: new Date(cutoffMs).toISOString(),\n      cutoffMs,\n      dryRun,\n      sandboxMode,\n      allowLiveArchive,\n      canMutateLive: !dryRun && !sandboxMode && allowLiveArchive,\n      pageSize,\n      maxWorkflowsToScan,\n      requestTimeoutMs,\n      maxRetries,\n      retryBaseDelayMs,\n      namePrefixFilter,\n      excludeNameRegexRaw,\n      reportWebhookUrl,\n      slackWebhookUrl,\n      hubspotBaseUrl: 'https://api.hubapi.com'\n    }\n  }\n];"
+      },
+      "id": "node-normalize-config",
+      "name": "Normalize Config and Safety Gates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        350
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const cfg = ($input.all()[0] && $input.all()[0].json) || {};\nconst hubspotToken = String((($env && $env.HUBSPOT_PRIVATE_APP_TOKEN) || '')).trim();\n\nif (!hubspotToken) {\n  throw new Error('Missing HUBSPOT_PRIVATE_APP_TOKEN environment variable.');\n}\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nasync function fetchWithRetry(url, options = {}) {\n  let attempt = 0;\n  let lastError = null;\n\n  while (attempt <= cfg.maxRetries) {\n    const controller = new AbortController();\n    const timer = setTimeout(() => controller.abort(), cfg.requestTimeoutMs);\n\n    try {\n      const response = await fetch(url, {\n        ...options,\n        signal: controller.signal,\n        headers: {\n          Authorization: `Bearer ${hubspotToken}`,\n          Accept: 'application/json',\n          ...(options.headers || {})\n        }\n      });\n      clearTimeout(timer);\n\n      if (response.ok) {\n        return await response.json();\n      }\n\n      const status = response.status;\n      const bodyText = await response.text();\n      const isRetryable = status === 429 || status >= 500;\n\n      if (!isRetryable || attempt === cfg.maxRetries) {\n        throw new Error(`HubSpot API ${status} on ${url}: ${bodyText.slice(0, 300)}`);\n      }\n\n      const retryAfterHeader = response.headers.get('retry-after');\n      const retryAfterSec = retryAfterHeader ? Number.parseFloat(retryAfterHeader) : Number.NaN;\n      const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0\n        ? Math.min(retryAfterSec * 1000, 30000)\n        : cfg.retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250);\n\n      await sleep(backoffMs);\n      attempt += 1;\n    } catch (err) {\n      clearTimeout(timer);\n      lastError = err;\n      if (attempt === cfg.maxRetries) {\n        throw err;\n      }\n      const backoffMs = cfg.retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250);\n      await sleep(backoffMs);\n      attempt += 1;\n    }\n  }\n\n  throw lastError || new Error(`Failed fetching ${url}`);\n}\n\nconst workflows = [];\nlet afterCursor = null;\nlet pageCount = 0;\n\nwhile (workflows.length < cfg.maxWorkflowsToScan && pageCount < 100) {\n  const params = new URLSearchParams({ limit: String(cfg.pageSize) });\n  if (afterCursor) params.set('after', String(afterCursor));\n  const wfPayload = await fetchWithRetry(`${cfg.hubspotBaseUrl}/automation/v4/flows?${params.toString()}`);\n  const batch = Array.isArray(wfPayload.results) ? wfPayload.results : [];\n\n  for (const item of batch) {\n    workflows.push(item);\n    if (workflows.length >= cfg.maxWorkflowsToScan) break;\n  }\n\n  const nextAfter = wfPayload && wfPayload.paging && wfPayload.paging.next && wfPayload.paging.next.after;\n  if (!nextAfter || batch.length === 0) break;\n  afterCursor = nextAfter;\n  pageCount += 1;\n}\n\nconst forms = [];\nlet formAfter = null;\nlet formPages = 0;\nwhile (formPages < 50) {\n  const fParams = new URLSearchParams({ limit: String(cfg.pageSize) });\n  if (formAfter) fParams.set('after', String(formAfter));\n  const fPayload = await fetchWithRetry(`${cfg.hubspotBaseUrl}/marketing/v3/forms?${fParams.toString()}`);\n  const fBatch = Array.isArray(fPayload.results) ? fPayload.results : [];\n  forms.push(...fBatch);\n  const nextFormAfter = fPayload && fPayload.paging && fPayload.paging.next && fPayload.paging.next.after;\n  if (!nextFormAfter || fBatch.length === 0) break;\n  formAfter = nextFormAfter;\n  formPages += 1;\n}\n\nconst lists = [];\nlet listOffset = 0;\nlet listPages = 0;\nwhile (listPages < 50) {\n  const lPayload = await fetchWithRetry(`${cfg.hubspotBaseUrl}/contacts/v1/lists?count=${cfg.pageSize}&offset=${listOffset}`);\n  const lBatch = Array.isArray(lPayload.lists) ? lPayload.lists : [];\n  lists.push(...lBatch);\n  if (!lPayload['has-more'] || lBatch.length === 0) break;\n  listOffset = Number(lPayload.offset || listOffset + lBatch.length);\n  listPages += 1;\n}\n\nreturn [\n  {\n    json: {\n      config: cfg,\n      workflows,\n      forms,\n      lists,\n      fetchedAt: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "node-fetch-hubspot-assets",
+      "name": "Fetch Workflows, Forms and Lists",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        350
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const input = ($input.all()[0] && $input.all()[0].json) || {};\nconst cfg = input.config || {};\nconst workflows = Array.isArray(input.workflows) ? input.workflows : [];\nconst forms = Array.isArray(input.forms) ? input.forms : [];\nconst lists = Array.isArray(input.lists) ? input.lists : [];\n\nconst excludeRegex = cfg.excludeNameRegexRaw ? new RegExp(cfg.excludeNameRegexRaw, 'i') : null;\nconst prefixLower = (cfg.namePrefixFilter || '').toLowerCase();\n\nconst parseTimestampMs = (raw) => {\n  if (!raw) return null;\n  if (typeof raw === 'number' && Number.isFinite(raw)) {\n    return raw < 1e12 ? raw * 1000 : raw;\n  }\n  const parsed = Date.parse(String(raw));\n  return Number.isFinite(parsed) ? parsed : null;\n};\n\nconst isWorkflowInactiveOrPaused = (wf) => {\n  const enabled = wf.isEnabled !== undefined ? wf.isEnabled : wf.enabled;\n  const status = String(wf.status || wf.state || '').toUpperCase();\n  if (enabled === false) return true;\n  if (['PAUSED', 'DISABLED', 'INACTIVE', 'DRAFT', 'ARCHIVED', 'OFF'].includes(status)) return true;\n  return false;\n};\n\nconst extractWebhookTargets = (wf) => {\n  const serialized = JSON.stringify(wf || {});\n  const urlMatches = serialized.match(/https?:\\/\\/[^\"'\\s<>\\\\]+/gi) || [];\n  const uniqueUrls = [...new Set(urlMatches.map((u) => u.replace(/[,;)]+$/, '')))];\n  const webhookUrls = uniqueUrls.filter((u) => /webhook|hook|zapier|make|n8n|pipedream|workato/i.test(u));\n  return { webhookUrls, allExternalUrls: uniqueUrls };\n};\n\nconst findDependentForms = (wfId, wfName) => {\n  const matches = [];\n  for (const form of forms) {\n    const serialized = JSON.stringify(form || {});\n    const hit = (wfId && serialized.includes(wfId)) || (wfName && wfName.length >= 4 && serialized.includes(wfName));\n    if (hit) {\n      matches.push({\n        assetType: 'form',\n        assetId: String(form.id || form.guid || ''),\n        assetName: String(form.name || 'Unnamed Form'),\n        archived: Boolean(form.archived)\n      });\n    }\n  }\n  return matches;\n};\n\nconst findDependentLists = (wfId, wfName) => {\n  const matches = [];\n  for (const list of lists) {\n    const serialized = JSON.stringify(list || {});\n    const hit = (wfId && serialized.includes(wfId)) || (wfName && wfName.length >= 4 && serialized.includes(wfName));\n    if (hit) {\n      matches.push({\n        assetType: 'list',\n        assetId: String(list.listId || list.id || ''),\n        assetName: String(list.name || 'Unnamed List'),\n        listType: String(list.listType || (list.dynamic ? 'DYNAMIC' : 'STATIC'))\n      });\n    }\n  }\n  return matches;\n};\n\nconst candidates = [];\nconst skippedWorkflows = [];\n\nfor (const wf of workflows) {\n  const wfId = String(wf.id || wf.flowId || 'unknown-id');\n  const wfName = String(wf.name || 'Untitled Workflow');\n\n  if (prefixLower && !wfName.toLowerCase().startsWith(prefixLower)) {\n    skippedWorkflows.push({ wfId, wfName, reason: 'prefix_mismatch' });\n    continue;\n  }\n  if (excludeRegex && excludeRegex.test(wfName)) {\n    skippedWorkflows.push({ wfId, wfName, reason: 'excluded_by_regex' });\n    continue;\n  }\n\n  const inactive = isWorkflowInactiveOrPaused(wf);\n  const lastUpdatedRaw = wf.updatedAt || wf.lastModifiedAt || wf.updatedDate || wf.createdAt || null;\n  const lastUpdatedMs = parseTimestampMs(lastUpdatedRaw);\n  const ageDays = lastUpdatedMs !== null ? Math.floor((Date.now() - lastUpdatedMs) / 86400000) : null;\n  const olderThanThreshold = lastUpdatedMs !== null ? lastUpdatedMs <= cfg.cutoffMs : false;\n\n  if (!inactive || !olderThanThreshold) {\n    skippedWorkflows.push({\n      wfId,\n      wfName,\n      inactive,\n      lastUpdatedIso: lastUpdatedMs ? new Date(lastUpdatedMs).toISOString() : null,\n      ageDays,\n      reason: !inactive ? 'active_workflow' : 'recent_or_missing_timestamp'\n    });\n    continue;\n  }\n\n  const depForms = findDependentForms(wfId, wfName);\n  const depLists = findDependentLists(wfId, wfName);\n  const webhookInfo = extractWebhookTargets(wf);\n\n  const totalDependencies = depForms.length + depLists.length + webhookInfo.webhookUrls.length;\n  const safeToDecommission = totalDependencies === 0;\n  const riskLevel = totalDependencies === 0 ? 'LOW' : (webhookInfo.webhookUrls.length > 0 ? 'HIGH' : 'MEDIUM');\n\n  const checklist = [\n    `[ ] Confirm workflow '${wfName}' (${wfId}) has been inactive/paused for ${ageDays !== null ? ageDays : cfg.inactiveDaysThreshold}+ days`,\n    depForms.length > 0\n      ? `[ ] Detach or update ${depForms.length} dependent form(s): ${depForms.map((f) => `${f.assetName} (${f.assetId})`).join(', ')}`\n      : '[x] No active/referenced forms detected',\n    depLists.length > 0\n      ? `[ ] Review or unlink ${depLists.length} referenced list(s): ${depLists.map((l) => `${l.assetName} (${l.assetId})`).join(', ')}`\n      : '[x] No referenced contact lists detected',\n    webhookInfo.webhookUrls.length > 0\n      ? `[ ] Disable or rotate ${webhookInfo.webhookUrls.length} outbound webhook target(s): ${webhookInfo.webhookUrls.join(', ')}`\n      : '[x] No outbound webhook endpoints detected',\n    `[ ] Export workflow JSON/definition backup before archiving (runId: ${cfg.runId})`,\n    safeToDecommission\n      ? '[ ] Eligible for safe archival once backup is verified'\n      : '[ ] Hold archival until all upstream/downstream dependencies are resolved'\n  ];\n\n  candidates.push({\n    runId: cfg.runId,\n    workflowId: wfId,\n    workflowName: wfName,\n    status: String(wf.status || wf.state || (wf.isEnabled === false ? 'DISABLED' : 'PAUSED')),\n    lastUpdatedIso: lastUpdatedMs ? new Date(lastUpdatedMs).toISOString() : null,\n    ageDays,\n    safeToDecommission,\n    riskLevel,\n    dependencyCounts: {\n      forms: depForms.length,\n      lists: depLists.length,\n      webhooks: webhookInfo.webhookUrls.length,\n      total: totalDependencies\n    },\n    dependencies: {\n      forms: depForms,\n      lists: depLists,\n      webhooks: webhookInfo.webhookUrls\n    },\n    decommissionChecklist: checklist,\n    executionMode: {\n      dryRun: cfg.dryRun,\n      sandboxMode: cfg.sandboxMode,\n      allowLiveArchive: cfg.allowLiveArchive,\n      canMutateLive: cfg.canMutateLive\n    }\n  });\n}\n\nconst safeCount = candidates.filter((c) => c.safeToDecommission).length;\nconst blockedCount = candidates.filter((c) => !c.safeToDecommission).length;\n\nconst markdownLines = [\n  '# HubSpot Inactive Workflow Dependency Audit',\n  `- **Run ID:** \\`${cfg.runId}\\``,\n  `- **Generated At:** ${cfg.triggeredAt}`,\n  `- **Inactivity Threshold:** ${cfg.inactiveDaysThreshold} days (cutoff before ${cfg.cutoffIso})`,\n  `- **Safety Gates:** \\`DRY_RUN=${cfg.dryRun}\\`, \\`SANDBOX_MODE=${cfg.sandboxMode}\\`, \\`ALLOW_LIVE_ARCHIVE=${cfg.allowLiveArchive}\\``,\n  `- **Summary:** ${candidates.length} stale inactive workflows found (${safeCount} safe to decommission, ${blockedCount} blocked by dependencies)`,\n  ''\n];\n\nfor (const item of candidates) {\n  markdownLines.push(`## ${item.workflowName} (\\`${item.workflowId}\\`)`);\n  markdownLines.push(`- **Status:** ${item.status} | **Age:** ${item.ageDays !== null ? item.ageDays : 'unknown'} days | **Risk:** ${item.riskLevel} | **Safe to Decommission:** ${item.safeToDecommission ? 'YES' : 'NO'}`);\n  markdownLines.push(`- **Dependencies:** Forms (${item.dependencyCounts.forms}), Lists (${item.dependencyCounts.lists}), Webhooks (${item.dependencyCounts.webhooks})`);\n  for (const step of item.decommissionChecklist) {\n    markdownLines.push(`  - ${step}`);\n  }\n  markdownLines.push('');\n}\n\nreturn [\n  {\n    json: {\n      runId: cfg.runId,\n      triggeredAt: cfg.triggeredAt,\n      config: cfg,\n      counts: {\n        totalWorkflowsScanned: workflows.length,\n        totalFormsScanned: forms.length,\n        totalListsScanned: lists.length,\n        staleInactiveWorkflows: candidates.length,\n        safeToDecommission: safeCount,\n        blockedByDependencies: blockedCount,\n        skippedWorkflows: skippedWorkflows.length\n      },\n      candidates,\n      skippedWorkflows,\n      markdownReport: markdownLines.join('\\n')\n    }\n  }\n];"
+      },
+      "id": "node-audit-dependencies",
+      "name": "Audit Dependencies and Build Checklist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        350
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-can-mutate-live",
+              "leftValue": "={{ $json.config.canMutateLive }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node-safety-gate-if",
+      "name": "Live Archive Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1260,
+        350
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const data = ($input.all()[0] && $input.all()[0].json) || {};\nconst cfg = data.config || {};\nconst candidates = Array.isArray(data.candidates) ? data.candidates : [];\n\nconst simulatedActions = candidates.map((item) => ({\n  workflowId: item.workflowId,\n  workflowName: item.workflowName,\n  safeToDecommission: item.safeToDecommission,\n  action: item.safeToDecommission ? 'WOULD_ARCHIVE_IN_LIVE_MODE' : 'BLOCKED_PENDING_DEPENDENCY_CLEANUP',\n  dryRun: cfg.dryRun,\n  sandboxMode: cfg.sandboxMode,\n  allowLiveArchive: cfg.allowLiveArchive\n}));\n\nreturn [\n  {\n    json: {\n      ...data,\n      archiveExecution: {\n        executedLiveMutations: false,\n        reason: 'Protected by DRY_RUN, SANDBOX_MODE, or ALLOW_LIVE_ARCHIVE safety gates',\n        simulatedActions\n      }\n    }\n  }\n];"
+      },
+      "id": "node-dry-run-guard",
+      "name": "Dry-Run Guard and Checklist Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const data = ($input.all()[0] && $input.all()[0].json) || {};\nconst cfg = data.config || {};\nconst hubspotToken = String((($env && $env.HUBSPOT_PRIVATE_APP_TOKEN) || '')).trim();\nconst candidates = Array.isArray(data.candidates) ? data.candidates : [];\nconst results = [];\n\nfor (const item of candidates) {\n  if (!item.safeToDecommission) {\n    results.push({\n      workflowId: item.workflowId,\n      workflowName: item.workflowName,\n      status: 'SKIPPED_HAS_DEPENDENCIES',\n      dependencyCounts: item.dependencyCounts\n    });\n    continue;\n  }\n\n  const archiveUrl = `${cfg.hubspotBaseUrl}/automation/v4/flows/${encodeURIComponent(item.workflowId)}`;\n  const response = await fetch(archiveUrl, {\n    method: 'PATCH',\n    headers: {\n      Authorization: `Bearer ${hubspotToken}`,\n      'Content-Type': 'application/json',\n      Accept: 'application/json'\n    },\n    body: JSON.stringify({ isEnabled: false, archived: true })\n  });\n\n  const responseText = await response.text();\n  results.push({\n    workflowId: item.workflowId,\n    workflowName: item.workflowName,\n    httpStatus: response.status,\n    archived: response.ok,\n    responsePreview: responseText.slice(0, 200)\n  });\n}\n\nreturn [\n  {\n    json: {\n      ...data,\n      archiveExecution: {\n        executedLiveMutations: true,\n        results\n      }\n    }\n  }\n];"
+      },
+      "id": "node-live-archive",
+      "name": "Archive Safe Workflows (Guarded)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all().map((i) => i.json || {});\nconst payload = items[0] || {};\nconst cfg = payload.config || {};\nconst counts = payload.counts || {};\n\nif (cfg.slackWebhookUrl) {\n  const summaryText = `HubSpot Inactive Workflow Audit (${payload.runId}): Scanned ${counts.totalWorkflowsScanned || 0} workflows -> ${counts.staleInactiveWorkflows || 0} stale inactive (${counts.safeToDecommission || 0} safe, ${counts.blockedByDependencies || 0} blocked). DRY_RUN=${cfg.dryRun}, SANDBOX_MODE=${cfg.sandboxMode}.`;\n  await fetch(cfg.slackWebhookUrl, {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json' },\n    body: JSON.stringify({ text: summaryText })\n  });\n}\n\nif (cfg.reportWebhookUrl) {\n  await fetch(cfg.reportWebhookUrl, {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json' },\n    body: JSON.stringify({\n      runId: payload.runId,\n      triggeredAt: payload.triggeredAt,\n      counts: payload.counts,\n      candidates: payload.candidates,\n      archiveExecution: payload.archiveExecution,\n      markdownReport: payload.markdownReport\n    })\n  });\n}\n\nreturn [\n  {\n    json: {\n      runId: payload.runId,\n      triggeredAt: payload.triggeredAt,\n      counts: payload.counts,\n      archiveExecution: payload.archiveExecution,\n      candidates: payload.candidates,\n      markdownReport: payload.markdownReport\n    }\n  }\n];"
+      },
+      "id": "node-dispatch-report",
+      "name": "Publish Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        350
+      ]
+    }
+  ],
+  "connections": {
+    "Weekly Audit Schedule": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config and Safety Gates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Audit Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config and Safety Gates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config and Safety Gates": {
+      "main": [
+        [
+          {
+            "node": "Fetch Workflows, Forms and Lists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Workflows, Forms and Lists": {
+      "main": [
+        [
+          {
+            "node": "Audit Dependencies and Build Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Dependencies and Build Checklist": {
+      "main": [
+        [
+          {
+            "node": "Live Archive Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Archive Gate": {
+      "main": [
+        [
+          {
+            "node": "Archive Safe Workflows (Guarded)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Dry-Run Guard and Checklist Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Archive Safe Workflows (Guarded)": {
+      "main": [
+        [
+          {
+            "node": "Publish Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dry-Run Guard and Checklist Output": {
+      "main": [
+        [
+          {
+            "node": "Publish Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1.0.0"
+}
